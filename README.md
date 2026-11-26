@@ -631,15 +631,104 @@ The client reconnects every 5 seconds if the broker is unavailable.
 
 ### Requirements
 
-- Go 1.23+
-- [mage](https://magefile.org/) (only for `mage build`/`mage fields`/packaging)
+- Go 1.26
+- [mage](https://magefile.org/) (for `mage update` and packaging)
+- Docker and Python 3.12 to package
 - Network access to RabbitMQ, the Magnum GraphQL API and Elasticsearch
 
 ### Build
 
+routelogbeat is built on Elastic Beats **8.19.25** with Go **1.26**. It uses a
+fork of Beats, [thetherington/beats8](https://github.com/thetherington/beats8)
+(tag `v7.9.19`), which carries two small libbeat changes: a fix for the debug
+"Publish event" log line, and `geo_shape` support in field mappings (unused
+here). `go.mod` points at the fork with
+`replace github.com/elastic/beats/v7 => github.com/thetherington/beats8/v7 v7.9.19`;
+the module path stays `github.com/elastic/beats/v7`. The fork's tags are shared
+with other beats, so add a new tag for each change and never move an existing
+one.
+
 ```bash
 go build -o routelogbeat .        # or: mage build
 ```
+
+For development against a local checkout of the fork, an optional Go workspace
+can sit one level up:
+
+```
+routelogbeat_workspace/
+├── go.work        # uses ./beats and ./routelogbeat
+├── beats/         # thetherington/beats8 checkout
+└── routelogbeat/  # this repository
+```
+
+> **The workspace is only used for local builds.** Packaging builds inside a
+> container that mounts only `routelogbeat/`, so it can't see `go.work` or
+> `../beats` and uses the fork version in `go.mod`. Run `go mod tidy` with
+> `GOWORK=off` so that `go.mod` matches what packaging builds, and push and tag
+> fork changes before packaging.
+
+After changing `_meta/fields.yml` or the config templates in `_meta/config/`,
+regenerate `fields.yml`, `include/fields.go`, the docs and the
+`routelogbeat*.yml` files:
+
+```bash
+PYTHON_EXE=python3.12 mage update
+```
+
+> `mage update` **overwrites** `routelogbeat.yml`, `routelogbeat.reference.yml`
+> and `routelogbeat.docker.yml` from the templates. `mage package` and
+> `mage config` do the same. Copy any local edits first, or make them in
+> `_meta/config/`.
+
+> **Python 3.12.** `mage update` sets up Beats' Python test environment, whose
+> pinned packages don't install on Python 3.13 or later. If the system Python
+> is newer, install 3.12 (for example `uv python install 3.12`) and set
+> `PYTHON_EXE=python3.12`. If the environment was already created with the
+> wrong Python, delete `build/python-env` first.
+
+> **Don't use `mage fmt` or `mage check` on the Python scripts.** Beats pins an
+> old autopep8 that, under Python 3.12, inserts spaces inside f-strings, which
+> changes the log lines `scripts/route_syslog_sim.py` sends (`INFO:jsonrpc:`
+> becomes `INFO: jsonrpc:`). If either command was run, revert its changes to
+> `scripts/*.py` and `tests/system/*.py`. `mage check` also fails whenever the
+> working tree has uncommitted changes.
+
+### Packaging
+
+```bash
+BEAT_GO_VERSION=1.26.11 PYTHON_EXE=python3.12 PLATFORMS=linux/amd64 mage package
+git checkout -- routelogbeat.yml    # package runs update, which resets it
+```
+
+This builds the tar.gz, deb, rpm and two Docker images (Ubuntu and Wolfi) in
+`build/distributions/`. Omit `PLATFORMS` to build every platform. The binary is
+compiled in Elastic's `golang-crossbuild` image, on Debian 11, so it needs
+nothing newer than glibc 2.3.3. Don't put a binary from `mage build` into a
+package: a host build needs the host's newer glibc.
+
+**Go version.** Without `BEAT_GO_VERSION`, packaging uses Go 1.26.10, which
+lacks the fix for GO-2026-6859 (`net/http`). Until Elastic publishes a 1.26.11
+image, packages are built with a local stand-in: Elastic's 1.26.10 image with Go
+replaced by the official 1.26.11 release, tagged
+`docker.elastic.co/beats-dev/golang-crossbuild:1.26.11-main-debian11`. The
+Dockerfile and build script are in tropobeat's README (section 5, Packaging).
+When Elastic publishes its own image, remove the local one with `docker rmi`
+and package again.
+
+**Check every package before release.** Confirm the Go version, the fork
+version and the libraries that were actually compiled in:
+
+```bash
+tar -xzf build/distributions/routelogbeat-oss-*-linux-x86_64.tar.gz -C /tmp
+go version -m /tmp/routelogbeat-*-linux-x86_64/routelogbeat | grep -E 'go1\.|beats8|x/crypto|x/net'
+go run golang.org/x/vuln/cmd/govulncheck@latest -mode=binary /tmp/routelogbeat-*-linux-x86_64/routelogbeat
+```
+
+> **Upgrading from 8.18.** The beat writes to the data stream
+> `routelogbeat-<version>`, which becomes `routelogbeat-8.19.25`. Load the new
+> index template (`./routelogbeat setup --index-management`) before starting
+> the upgraded beat.
 
 ### Run
 
